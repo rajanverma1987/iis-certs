@@ -18,6 +18,7 @@ import {
   assertSafeDomains,
   assertSafeEmail,
 } from './validation';
+import { HttpSysChallengeServer } from './challengeServer.service';
 
 export type ProgressFn = (phase: string, message: string, percent: number) => void;
 
@@ -70,21 +71,24 @@ function challengeDir(sitePhysicalPath: string): string {
 }
 
 function writeWebConfig(filePath: string, contents: string): void {
-  if (!fs.existsSync(filePath)) {
-    fs.writeFileSync(filePath, contents, 'utf8');
-  }
+  // Always overwrite so challenge fixes apply on every request
+  fs.writeFileSync(filePath, contents, 'utf8');
 }
 
 function ensureChallengeWebConfigs(sitePhysicalPath: string, challengeDirectory: string): void {
   const wellKnownDir = path.dirname(challengeDirectory);
   fs.mkdirSync(challengeDirectory, { recursive: true });
 
-  // Allow serving under /.well-known (IIS may treat it as a hidden segment)
   writeWebConfig(
     path.join(wellKnownDir, 'web.config'),
     `<?xml version="1.0" encoding="UTF-8"?>
 <configuration>
   <system.webServer>
+    <rewrite>
+      <rules>
+        <clear />
+      </rules>
+    </rewrite>
     <security>
       <requestFiltering>
         <hiddenSegments>
@@ -97,11 +101,17 @@ function ensureChallengeWebConfigs(sitePhysicalPath: string, challengeDirectory:
 `,
   );
 
+  // Force static-file serving and disable rewrite inheritance for challenge tokens
   writeWebConfig(
     path.join(challengeDirectory, 'web.config'),
     `<?xml version="1.0" encoding="UTF-8"?>
 <configuration>
   <system.webServer>
+    <rewrite>
+      <rules>
+        <clear />
+      </rules>
+    </rewrite>
     <staticContent>
       <remove fileExtension="." />
       <mimeMap fileExtension="." mimeType="text/plain" />
@@ -110,6 +120,9 @@ function ensureChallengeWebConfigs(sitePhysicalPath: string, challengeDirectory:
       <clear />
       <add name="StaticFile" path="*" verb="*" modules="StaticFileModule" resourceType="Either" requireAccess="Read" />
     </handlers>
+    <modules>
+      <remove name="ApplicationRequestRouting" />
+    </modules>
     <security>
       <requestFiltering allowDoubleEscaping="false">
         <fileExtensions allowUnlisted="true">
@@ -197,23 +210,49 @@ async function withTimeout<T>(
   }
 }
 
-async function fetchChallengeBody(url: string, timeoutMs: number): Promise<{
-  status: number;
-  body: string;
-}> {
+async function fetchChallengeBody(
+  url: string,
+  timeoutMs: number,
+  hostHeader?: string,
+): Promise<{ status: number; body: string }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
+    const headers: Record<string, string> = {
+      Connection: 'close',
+      Accept: '*/*',
+    };
+    if (hostHeader) headers.Host = hostHeader;
     const response = await fetch(url, {
       method: 'GET',
-      redirect: 'follow',
+      redirect: 'manual',
       signal: controller.signal,
-      headers: { Connection: 'close', Accept: '*/*' },
+      headers,
     });
     const body = (await response.text()).trim();
     return { status: response.status, body };
   } finally {
     clearTimeout(timer);
+  }
+}
+
+async function probeLocalIis(
+  domain: string,
+  token: string,
+  expectedBody: string,
+): Promise<'ok' | 'missing' | 'mismatch' | 'unreachable'> {
+  try {
+    const { status, body } = await fetchChallengeBody(
+      `http://127.0.0.1/.well-known/acme-challenge/${token}`,
+      8_000,
+      domain,
+    );
+    if (status === 200 && body === expectedBody.trim()) return 'ok';
+    if (status === 404) return 'missing';
+    if (status === 200) return 'mismatch';
+    return 'missing';
+  } catch {
+    return 'unreachable';
   }
 }
 
@@ -230,15 +269,31 @@ async function assertChallengeReachable(
   const url = `http://${domain}/.well-known/acme-challenge/${token}`;
   onProgress('challenge', `Checking ${url}`, 48);
 
+  const local = await probeLocalIis(domain, token, expectedBody);
+  if (local === 'ok') {
+    onProgress('challenge', `Local IIS serves challenge for ${domain}`, 49);
+  } else if (local === 'missing') {
+    onProgress(
+      'challenge',
+      `Local IIS returned 404 for Host ${domain} — check HTTP binding / rewrite / physical path`,
+      48,
+    );
+  } else if (local === 'mismatch') {
+    onProgress('challenge', `Local IIS returned unexpected challenge content for ${domain}`, 48);
+  }
+
   let lastError = '';
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
       const { status, body } = await fetchChallengeBody(url, 12_000);
-      if (status !== 200) {
+      if (status >= 300 && status < 400) {
+        lastError =
+          `HTTP ${status} redirect from ${url}. Remove HTTP→HTTPS redirects for /.well-known/acme-challenge/ during validation.`;
+      } else if (status !== 200) {
         lastError = `HTTP ${status} from ${url}`;
       } else if (body !== expectedBody.trim()) {
         lastError =
-          `Challenge file content mismatch at ${url}. IIS may not be serving the extensionless file (check web.config / static content).`;
+          `Challenge content mismatch at ${url}. IIS/ARR may be proxying to Node instead of serving the static file.`;
       } else {
         onProgress('challenge', `Challenge URL OK for ${domain}`, 50);
         return;
@@ -255,9 +310,17 @@ async function assertChallengeReachable(
     }
   }
 
-  throw new Error(
-    `${lastError}. Ensure DNS for ${domain} points to this server, Windows Firewall allows TCP 80, and IIS serves http://${domain}/.well-known/acme-challenge/`,
-  );
+  const hints: string[] = [
+    'With ARR/rewrite, the app uses an http.sys listener on /.well-known/acme-challenge/.',
+    'If this still fails: confirm DNS points to this server and TCP 80 is open end-to-end.',
+  ];
+  if (local === 'ok') {
+    hints.unshift(
+      'This machine answers the challenge, but the public hostname does not (DNS/firewall/load balancer).',
+    );
+  }
+
+  throw new Error(`${lastError}. ${hints.join(' ')}`);
 }
 
 export interface IssuedCertificate {
@@ -269,6 +332,7 @@ export interface IssuedCertificate {
 export async function issueCertificate(options: {
   domains: string[];
   sitePhysicalPath: string;
+  siteName?: string;
   onProgress?: ProgressFn;
 }): Promise<IssuedCertificate> {
   const settings = getSettings();
@@ -279,6 +343,16 @@ export async function issueCertificate(options: {
   const directoryUrl = acme.directory.letsencrypt.production;
 
   onProgress('account', 'Using Let\'s Encrypt production', 5);
+
+  if (options.siteName) {
+    try {
+      const { ensureSiteAcmeRewriteRule } = await import('./iis.service');
+      onProgress('challenge', 'Ensuring IIS rewrite bypass for ACME challenges', 8);
+      await ensureSiteAcmeRewriteRule(options.siteName);
+    } catch {
+      // Continue — folder web.config still applied per challenge write
+    }
+  }
 
   const accountKey = await loadOrCreateAccountKey();
   const client = new acme.Client({
@@ -314,16 +388,21 @@ export async function issueCertificate(options: {
     'ACME get authorizations',
   );
   const challengeFiles: string[] = [];
+  const challengeServer = new HttpSysChallengeServer();
+  const tokenResponses: Record<string, string> = {};
+  const pending: Array<{
+    domain: string;
+    challenge: (typeof authorizations)[number]['challenges'][number];
+    keyAuthorization: string;
+  }> = [];
 
   try {
-    let index = 0;
     for (const authz of authorizations) {
-      index += 1;
       const domain = authz.identifier.value;
       assertSafeDomainOrThrow(domain);
 
       if (authz.status === 'valid') {
-        onProgress('challenge', `${domain} already authorized`, 55);
+        onProgress('challenge', `${domain} already authorized`, 35);
         continue;
       }
 
@@ -333,35 +412,62 @@ export async function issueCertificate(options: {
       }
 
       const keyAuthorization = await client.getChallengeKeyAuthorization(challenge);
+      tokenResponses[challenge.token] = keyAuthorization;
+
       const filePath = writeChallengeFile(
         options.sitePhysicalPath,
         challenge.token,
         keyAuthorization,
       );
       challengeFiles.push(filePath);
+      pending.push({ domain, challenge, keyAuthorization });
 
       onProgress(
         'challenge',
-        `Wrote HTTP-01 file for ${domain} → /.well-known/acme-challenge/${challenge.token}`,
-        40,
+        `Prepared HTTP-01 for ${domain} (file + http.sys listener)`,
+        38,
       );
+    }
 
-      await assertChallengeReachable(domain, challenge.token, keyAuthorization, onProgress);
-
-      onProgress('challenge', `Asking Let's Encrypt to validate ${domain}`, 52);
-      await withTimeout(
-        client.completeChallenge(challenge),
-        60_000,
-        `completeChallenge(${domain})`,
+    if (pending.length) {
+      onProgress(
+        'challenge',
+        'Starting http.sys challenge listener (bypasses IIS ARR/rewrite)',
+        42,
       );
+      await challengeServer.start(tokenResponses);
 
-      onProgress('challenge', `Waiting for Let's Encrypt validation of ${domain}…`, 55);
-      await withTimeout(
-        client.waitForValidStatus(challenge),
-        180_000,
-        `Let's Encrypt validation for ${domain}`,
-      );
-      onProgress('challenge', `${domain} validated`, 58);
+      try {
+        for (const item of pending) {
+          await assertChallengeReachable(
+            item.domain,
+            item.challenge.token,
+            item.keyAuthorization,
+            onProgress,
+          );
+
+          onProgress('challenge', `Asking Let's Encrypt to validate ${item.domain}`, 52);
+          await withTimeout(
+            client.completeChallenge(item.challenge),
+            60_000,
+            `completeChallenge(${item.domain})`,
+          );
+
+          onProgress(
+            'challenge',
+            `Waiting for Let's Encrypt validation of ${item.domain}…`,
+            55,
+          );
+          await withTimeout(
+            client.waitForValidStatus(item.challenge),
+            180_000,
+            `Let's Encrypt validation for ${item.domain}`,
+          );
+          onProgress('challenge', `${item.domain} validated`, 58);
+        }
+      } finally {
+        await challengeServer.stop();
+      }
     }
 
     onProgress('csr', 'Generating CSR and finalizing order', 65);
@@ -389,6 +495,7 @@ export async function issueCertificate(options: {
       pfxPassword,
     };
   } finally {
+    await challengeServer.stop();
     cleanupChallengeFiles(challengeFiles);
   }
 }

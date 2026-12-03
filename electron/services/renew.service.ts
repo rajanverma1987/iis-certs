@@ -3,7 +3,11 @@ import { randomUUID } from 'crypto';
 import { issueCertificate } from './acme.service';
 import { importPfx } from './certStore.service';
 import { deployCertificateToSite } from './deploy.service';
-import { extractHostnames, listIisSites } from './iis.service';
+import {
+  extractHostnames,
+  listIisSites,
+  missingHttpHostnames,
+} from './iis.service';
 import { getManagedSites } from './status.service';
 import { upsertManagedMeta } from './settings.service';
 import type { JobProgressEvent, ManagedSite, RenewResult } from '../shared/types';
@@ -50,11 +54,19 @@ export async function requestOrRenewSite(
       );
     }
 
+    const missingHttp = missingHttpHostnames(site.bindings);
+    if (missingHttp.length) {
+      throw new Error(
+        `HTTP (port 80) hostname binding missing for: ${missingHttp.join(', ')}. Add an http binding in IIS for each domain before requesting a certificate.`,
+      );
+    }
+
     emit('start', `Starting certificate request for ${site.name}`, 1);
 
     const issued = await issueCertificate({
       domains: hostnames,
       sitePhysicalPath: site.physicalPath,
+      siteName: site.name,
       onProgress: (phase, message, percent) => emit(phase, message, percent),
     });
 
